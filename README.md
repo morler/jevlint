@@ -368,6 +368,19 @@ Entries do not expire automatically. Because `jev-latest` can change without
 changing its name, use `--refresh-cache` to reevaluate and replace cached
 results. Use `--clear-cache` to clear this project's cache before a run.
 
+## Performance baseline
+
+From the repository root, run `go run ./scripts/benchmark` (requires the Go
+build prerequisites above). The tool builds a temporary CLI and
+measures cold and warm caches for `check internal` at concurrency 4, 8, and 16.
+It also checks a one-file fixture that produces a finding and two localization
+requests. No real API key is needed; source only goes to a local loopback server.
+Use `--delay-ms 0` to remove the default 12 ms simulated service delay.
+
+The JSON Lines output separates rule evaluations from HTTP requests and reports
+body bytes, peak concurrency, cache hits, and wall time (excluding the build).
+See [the recorded baseline](scripts/benchmark.md) for comparison data.
+
 ## Eval
 
 `jevlint eval` scores your rules against fixtures you list in

@@ -1,7 +1,7 @@
 ---
 id: 2
 title: 建立 Jevlint 检查性能基线
-status: open
+status: closed
 priority: high
 labels:
     - docs
@@ -10,6 +10,7 @@ relations:
         - 3
 created: "2026-11-30"
 updated: "2026-11-30"
+closed: "2026-11-30"
 ---
 
 ## 目标
