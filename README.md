@@ -381,7 +381,9 @@ The JSON Lines output separates rule evaluations from HTTP requests and reports
 body bytes, peak concurrency, cache hits, and wall time (excluding the build).
 See [the recorded baseline](scripts/benchmark.md) for comparison data.
 Pass `--root DIR` to lint another checkout with the current binary, so a change
-can be measured against the same corpus.
+can be measured against the same corpus. Use `--max-in-flight 8` to simulate
+rate limiting with HTTP 429 and `Retry-After`; see the baseline for results
+and CI concurrency guidance.
 
 ## Eval
 

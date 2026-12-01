@@ -749,6 +749,15 @@ func TestTypeSafeEvaluateRetriesRateLimit(t *testing.T) {
 	}
 }
 
+func TestRetryDelayUsesRetryAfterSeconds(t *testing.T) {
+	t.Parallel()
+
+	headers := http.Header{"Retry-After": {"1"}}
+	if delay := retryDelay(0, headers); delay != time.Second {
+		t.Fatalf("retry delay = %s, want %s", delay, time.Second)
+	}
+}
+
 func TestTypeSafeErrorIncludesRequestID(t *testing.T) {
 	t.Parallel()
 

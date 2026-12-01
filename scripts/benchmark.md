@@ -53,3 +53,59 @@ warm. The harness changed, so the cold timing difference does not show a speedup
 in Jevlint. Compare future changes with this same script and checkout scope;
 use request counts for deterministic comparisons and wall time as a signal,
 not a threshold. This service does not measure live model behavior or rate limits.
+
+## Concurrency and rate limiting
+
+Run both modes against the same source tree. These commands use the
+`9d453df` corpus from the comparison above:
+
+```sh
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+git archive 9d453df | tar -xf - -C "$root"
+go run ./scripts/benchmark --root "$root"
+go run ./scripts/benchmark --root "$root" --max-in-flight 8
+```
+
+`--max-in-flight 8` runs only the cold scans. The loopback server admits
+up to eight requests for simulated processing and immediately rejects excess
+requests with HTTP 429 and `Retry-After: 1` (one second). Peak concurrency
+counts active requests plus an arriving request, even when it is rejected.
+Retries are attempts marked by the CLI's `X-Jevlint-Retry-Count` header.
+Each row runs one check; `check_failures` is 1 if the CLI aborts due to
+rate limiting and 0 otherwise. An aborted check has no report totals, and its
+wall time is time to failure, not time to scan the corpus.
+
+Sample from Linux x86-64 (kernel 7.3.6, Go 1.27.4), with a simulated
+12 ms service delay and a cold cache for each row:
+
+| Server limit | CLI concurrency | Wall time | Peak | HTTP requests | 429s | Retries | Failed checks | CLI exit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| None | 4 | 6.089 s | 4 | 1,736 | 0 | 0 | 0 | 0 |
+| None | 8 | 3.215 s | 8 | 1,736 | 0 | 0 | 0 | 0 |
+| None | 16 | 1.809 s | 16 | 1,736 | 0 | 0 | 0 | 0 |
+| 8 | 4 | 6.110 s | 4 | 1,736 | 0 | 0 | 0 | 0 |
+| 8 | 8 | 3.213 s | 8 | 1,736 | 0 | 0 | 0 | 0 |
+| 8 | 16 | 2.390 s | 9 | 1,265 | 24 | 16 | 1 | 2 |
+
+Successful cold scans completed all 10,500 evaluations. Unrestricted warm
+scans took about 0.38–0.40 s and made no HTTP requests. The over-limit row's
+counts and timing can vary with request scheduling. This is a simulated
+in-flight cap, not a live provider quota or a requests-per-minute limit.
+No source was sent to a real provider, so live rate limits and throughput
+are unverified.
+
+Keep **4** as the default when the provider's capacity is unknown. For cold
+runs, try **8** if your provider and quota can sustain it. Use **16** only
+if measurements on that backend show a gain without recurring 429s or
+failures. Higher concurrency offers little benefit on a warm cache.
+
+In CI, use the existing flags at the command that needs the override:
+
+```sh
+jevlint check --concurrency 8 --changed
+jevlint eval --concurrency 8
+```
+
+Do not add `JEVLINT_CONCURRENCY`: both entry points already have an explicit
+flag, and there is no demonstrated CI need that the flag cannot meet.

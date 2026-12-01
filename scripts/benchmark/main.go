@@ -20,20 +20,27 @@ import (
 	"time"
 )
 
-const fixtureRule = "benchmark-flag"
+const (
+	fixtureRule    = "benchmark-flag"
+	retryAfter     = "1"
+	rateLimitError = "benchmark service concurrency limit"
+)
 
 type counts struct {
-	HTTP     int `json:"http_requests"`
-	Bytes    int `json:"request_bytes"`
-	Localize int `json:"localize_requests"`
-	Peak     int `json:"peak_concurrency"`
+	HTTP        int `json:"http_requests"`
+	Bytes       int `json:"request_bytes"`
+	Localize    int `json:"localize_requests"`
+	Peak        int `json:"peak_concurrency"`
+	RateLimited int `json:"http_429"`
+	Retries     int `json:"retry_requests"`
 }
 
 type meter struct {
-	mu     sync.Mutex
-	delay  time.Duration
-	active int
-	counts counts
+	mu          sync.Mutex
+	delay       time.Duration
+	maxInFlight int
+	active      int
+	counts      counts
 }
 
 func (m *meter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -57,8 +64,23 @@ func (m *meter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if region {
 		m.counts.Localize++
 	}
+	if r.Header.Get("X-Jevlint-Retry-Count") != "" {
+		m.counts.Retries++
+	}
+	// Count the arriving request even if it is rejected immediately.
+	m.counts.Peak = max(m.counts.Peak, m.active+1)
+	if m.maxInFlight > 0 && m.active >= m.maxInFlight {
+		m.counts.RateLimited++
+		m.mu.Unlock()
+		w.Header().Set("Retry-After", retryAfter)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		if err := json.NewEncoder(w).Encode(map[string]string{"error": rateLimitError}); err != nil {
+			log.Printf("write benchmark response: %v", err)
+		}
+		return
+	}
 	m.active++
-	m.counts.Peak = max(m.counts.Peak, m.active)
 	m.mu.Unlock()
 	time.Sleep(m.delay)
 	type answer struct {
@@ -92,12 +114,14 @@ type report struct {
 }
 
 type sample struct {
-	report
+	*report
 	counts
 	Target      string  `json:"target"`
 	Mode        string  `json:"mode"`
 	Concurrency int     `json:"concurrency"`
 	WallSeconds float64 `json:"wall_seconds"`
+	ExitCode    int     `json:"exit_code"`
+	Failures    int     `json:"check_failures"`
 }
 
 type benchmark struct {
@@ -124,16 +148,24 @@ func (b benchmark) check(dir, target, cache string, concurrency, wantExit int, m
 	if ctx.Err() != nil {
 		return sample{}, ctx.Err()
 	}
-	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
-		return sample{}, fmt.Errorf("expected exit %d, got %v: %s", wantExit, err, stderr.String())
+	if cmd.ProcessState == nil {
+		return sample{}, fmt.Errorf("start check: %w", err)
 	}
-	result := sample{Target: target, Mode: mode, Concurrency: concurrency, WallSeconds: elapsed}
-	if err := json.Unmarshal(output, &result.report); err != nil {
-		return sample{}, err
-	}
+	result := sample{Target: target, Mode: mode, Concurrency: concurrency, WallSeconds: elapsed, ExitCode: cmd.ProcessState.ExitCode()}
 	b.meter.mu.Lock()
 	result.counts = b.meter.counts
 	b.meter.mu.Unlock()
+	switch {
+	case result.ExitCode == wantExit:
+		if err := json.Unmarshal(output, &result.report); err != nil {
+			return sample{}, err
+		}
+	case mode == "limited-cold" && result.ExitCode == 2 && result.RateLimited > 0 && bytes.Contains(stderr.Bytes(), []byte(rateLimitError)):
+		// The CLI stops on a service error and has no JSON report in this case.
+		result.Failures = 1
+	default:
+		return sample{}, fmt.Errorf("expected exit %d, got %v: %s", wantExit, err, stderr.String())
+	}
 	if result.Peak > concurrency {
 		return sample{}, fmt.Errorf("exceeded concurrency %d", concurrency)
 	}
@@ -167,7 +199,7 @@ func writeFixture(dir string) error {
 	return os.WriteFile(filepath.Join(dir, ".jevlint.json"), []byte(cfg), 0600)
 }
 
-func run(root string, delay time.Duration) error {
+func run(root string, delay time.Duration, maxInFlight int) error {
 	root, err := resolveRoot(root)
 	if err != nil {
 		return err
@@ -181,8 +213,15 @@ func run(root string, delay time.Duration) error {
 	if err != nil {
 		return err
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"go": runtime.Version(), "platform": runtime.GOOS + "/" + runtime.GOARCH, "delay_ms": delay.Milliseconds()}); err != nil {
+	settings := map[string]any{"go": runtime.Version(), "platform": runtime.GOOS + "/" + runtime.GOARCH, "delay_ms": delay.Milliseconds(), "max_in_flight": maxInFlight}
+	if maxInFlight > 0 {
+		settings["retry_after_seconds"] = retryAfter
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(settings); err != nil {
 		return err
+	}
+	if maxInFlight > 0 {
+		return measureLimited(binary, root, work, delay, maxInFlight)
 	}
 	m := &meter{delay: delay}
 	server := httptest.NewServer(m)
@@ -243,6 +282,24 @@ func (b benchmark) measureInternal(root, work string) error {
 	return nil
 }
 
+// measureLimited uses a fresh server and cold cache for each setting.
+func measureLimited(binary, root, work string, delay time.Duration, maxInFlight int) error {
+	for _, concurrency := range []int{4, 8, 16} {
+		m := &meter{delay: delay, maxInFlight: maxInFlight}
+		server := httptest.NewServer(m)
+		b := benchmark{binary: binary, endpoint: server.URL + "/v1/systemone", meter: m}
+		result, err := b.check(root, "internal", filepath.Join(work, fmt.Sprintf("cache-%d", concurrency)), concurrency, 0, "limited-cold")
+		server.Close()
+		if err != nil {
+			return err
+		}
+		if concurrency <= maxInFlight && (result.RateLimited != 0 || result.Retries != 0) {
+			return fmt.Errorf("unexpected rate limiting at concurrency %d (service limit: %d)", concurrency, maxInFlight)
+		}
+	}
+	return nil
+}
+
 func (b benchmark) checkLocalization(work string) error {
 	if err := writeFixture(work); err != nil {
 		return err
@@ -264,11 +321,15 @@ func (b benchmark) checkLocalization(work string) error {
 func main() {
 	delay := flag.Int("delay-ms", 12, "simulated delay per request (milliseconds)")
 	root := flag.String("root", "", "directory to scan and lint (default: the current checkout)")
+	maxInFlight := flag.Int("max-in-flight", 0, "simulate a service concurrency limit (0 disables rate limiting)")
 	flag.Parse()
 	if *delay < 0 {
 		log.Fatal("--delay-ms must be non-negative")
 	}
-	if err := run(*root, time.Duration(*delay)*time.Millisecond); err != nil {
+	if *maxInFlight < 0 {
+		log.Fatal("--max-in-flight must be non-negative")
+	}
+	if err := run(*root, time.Duration(*delay)*time.Millisecond, *maxInFlight); err != nil {
 		log.Fatal(err)
 	}
 }
