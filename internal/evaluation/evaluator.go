@@ -40,6 +40,13 @@ type Evaluator interface {
 	Evaluate(context.Context, Batch) (map[string]Result, error)
 }
 
+// RuleLimitProvider reports how many rules one request may carry. A runner
+// groups rules into requests and uses the limit to keep a merged request within
+// what the backend accepts.
+type RuleLimitProvider interface {
+	MaxRulesPerRequest() int
+}
+
 // CacheStats counts cache hits, misses, and writes.
 type CacheStats struct {
 	Hits   uint64 `json:"hits"`

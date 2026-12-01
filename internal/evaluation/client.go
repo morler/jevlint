@@ -358,6 +358,16 @@ func (client *Client) evaluateOnce(
 	return cloneResults(call.results), call.err
 }
 
+// MaxRulesPerRequest reports how many rules one request may carry, or 0 when
+// the provider publishes no limit.
+func (client *Client) MaxRulesPerRequest() int {
+	limit, ok := client.provider.(maxQuestionsProvider)
+	if !ok {
+		return 0
+	}
+	return limit.MaxQuestions()
+}
+
 // CacheStats returns the cache counts for this client.
 func (client *Client) CacheStats() CacheStats {
 	return CacheStats{

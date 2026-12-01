@@ -125,6 +125,9 @@ func (CloudflareProvider) ValidateQuestions(questions map[string]question) error
 	return nil
 }
 
+// MaxQuestions reports Cloudflare's per-request question cap.
+func (CloudflareProvider) MaxQuestions() int { return maxCloudflareQuestions }
+
 // MaxBodyBytes caps the request body at Cloudflare's limit.
 func (CloudflareProvider) MaxBodyBytes() int { return maxCloudflareBodyBytes }
 

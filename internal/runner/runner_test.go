@@ -13,6 +13,7 @@ import (
 	"github.com/codegirl-007/jevlint/internal/evaluation"
 	"github.com/codegirl-007/jevlint/internal/evidence"
 	"github.com/codegirl-007/jevlint/internal/parsing"
+	"github.com/codegirl-007/jevlint/internal/repository"
 )
 
 type recordingEvaluator struct {
@@ -1241,4 +1242,266 @@ func testExtractor(t *testing.T, presets ...string) *parsing.Extractor {
 		t.Fatalf("NewExtractor() error = %v", err)
 	}
 	return extractor
+}
+
+func TestMergeByEvidenceJoinsRulesWithTheSameEvidence(t *testing.T) {
+	t.Parallel()
+
+	entries := []unitRule{
+		plainEntry("naming", 0),
+		plainEntry("semicolons", 1),
+	}
+	batches := mergeByEvidence(entries, 0)
+	if len(batches) != 1 || len(batches[0].rules) != 2 {
+		t.Fatalf("batches = %#v, want one batch with two rules", batches)
+	}
+	if got := batchRuleIDs(batches[0]); strings.Join(got, ",") != "naming,semicolons" {
+		t.Fatalf("rule order = %v, want configuration order", got)
+	}
+	if len(batches[0].evidence) != 0 {
+		t.Fatalf("evidence = %#v, want none", batches[0].evidence)
+	}
+}
+
+func TestMergeByEvidenceJoinsDifferentContextFlagsWithNoEvidence(t *testing.T) {
+	t.Parallel()
+
+	entries := []unitRule{
+		plainEntry("naming", 0),
+		{rule: ruleWithID("database-joins"), request: evidence.Request{Callees: true}, rank: 1, index: 1},
+	}
+	batches := mergeByEvidence(entries, 0)
+	if len(batches) != 1 || len(batches[0].rules) != 2 {
+		t.Fatalf("batches = %#v, want both rules in one request", batches)
+	}
+}
+
+func TestMergeByEvidenceKeepsDifferentEvidenceApart(t *testing.T) {
+	t.Parallel()
+
+	first := evidence.Evidence{Kind: evidence.KindCallee, Symbol: "loadUsers", Path: "users.go"}
+	second := evidence.Evidence{Kind: evidence.KindCallee, Symbol: "loadAccounts", Path: "users.go"}
+	entries := []unitRule{
+		{rule: ruleWithID("a"), request: evidence.Request{Callees: true}, items: []evidence.Evidence{first}, rank: 1},
+		{rule: ruleWithID("b"), request: evidence.Request{Callees: true}, items: []evidence.Evidence{second}, rank: 1, index: 1},
+	}
+	batches := mergeByEvidence(entries, 0)
+	if len(batches) != 2 {
+		t.Fatalf("batches = %#v, want separate requests for different evidence", batches)
+	}
+}
+
+func TestMergeByEvidenceKeepsEvidenceOrder(t *testing.T) {
+	t.Parallel()
+
+	first := evidence.Evidence{Kind: evidence.KindCallee, Symbol: "loadUsers"}
+	second := evidence.Evidence{Kind: evidence.KindCallee, Symbol: "loadAccounts"}
+	entries := []unitRule{
+		{rule: ruleWithID("a"), request: evidence.Request{Callees: true}, items: []evidence.Evidence{first, second}, rank: 1},
+		{rule: ruleWithID("b"), request: evidence.Request{Callees: true}, items: []evidence.Evidence{second, first}, rank: 1, index: 1},
+	}
+	batches := mergeByEvidence(entries, 0)
+	if len(batches) != 2 {
+		t.Fatalf("batches = %#v, want separate requests for a different evidence order", batches)
+	}
+}
+
+func TestMergeByEvidenceKeepsDuplicateRuleIDsApart(t *testing.T) {
+	t.Parallel()
+
+	entries := []unitRule{
+		plainEntry("naming", 0),
+		plainEntry("naming", 1),
+	}
+	batches := mergeByEvidence(entries, 0)
+	if len(batches) != 2 {
+		t.Fatalf("batches = %#v, want a separate request per duplicate rule ID", batches)
+	}
+}
+
+func TestMergeByEvidenceStopsAtTheRuleLimit(t *testing.T) {
+	t.Parallel()
+
+	entries := []unitRule{
+		plainEntry("a", 0),
+		plainEntry("b", 1),
+		plainEntry("c", 2),
+	}
+	batches := mergeByEvidence(entries, 2)
+	if len(batches) != 2 {
+		t.Fatalf("batches = %#v, want the cap to split the batch", batches)
+	}
+	for _, batch := range batches {
+		if len(batch.rules) > 2 {
+			t.Fatalf("batch = %#v, want at most two rules", batch)
+		}
+	}
+	if got := batchRuleIDs(batches[1]); strings.Join(got, ",") != "c" {
+		t.Fatalf("remainder = %v", got)
+	}
+}
+
+func TestJobsForUnitsMergesRulesWithoutEvidence(t *testing.T) {
+	t.Parallel()
+
+	unit := parsing.CodeUnit{Kind: parsing.CodeKindFunction, Name: "f", Path: "f.go"}
+	rules := []config.Rule{
+		{ID: "plain-first", Kinds: []config.TargetKind{config.TargetKindFunction}},
+		{ID: "enriched", Kinds: []config.TargetKind{config.TargetKindFunction}, Context: config.RuleContext{Callees: true}},
+		{ID: "plain-second", Kinds: []config.TargetKind{config.TargetKindFunction}},
+	}
+	requests := map[string]evidence.Request{
+		"plain-first":  {},
+		"enriched":     {Callees: true},
+		"plain-second": {},
+	}
+	jobs := jobsForUnits(
+		[]parsing.CodeUnit{unit},
+		rules,
+		requests,
+		repository.New(nil, ""),
+		0,
+	)
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %#v, want all rules merged when none resolves evidence", jobs)
+	}
+	var ids []string
+	for _, job := range jobs {
+		for _, rule := range job.rules {
+			ids = append(ids, rule.ID)
+		}
+	}
+	if got := strings.Join(ids, ","); got != "plain-first,plain-second,enriched" {
+		t.Fatalf("rule order = %q, want plain rules before the enriched one", got)
+	}
+}
+
+func TestJobsForUnitsKeepsDifferentUnitsApart(t *testing.T) {
+	t.Parallel()
+
+	units := []parsing.CodeUnit{
+		{Kind: parsing.CodeKindFunction, Name: "first", Path: "f.go", StartLine: 1},
+		{Kind: parsing.CodeKindFunction, Name: "second", Path: "f.go", StartLine: 5},
+	}
+	rules := []config.Rule{
+		{ID: "naming", Kinds: []config.TargetKind{config.TargetKindFunction}},
+	}
+	jobs := jobsForUnits(units, rules, map[string]evidence.Request{"naming": {}}, repository.New(nil, ""), 0)
+	if len(jobs) != 2 || jobs[0].unit.Name == jobs[1].unit.Name {
+		t.Fatalf("jobs = %#v, want one job per code unit", jobs)
+	}
+}
+
+func TestCheckMergesRulesThatResolveToTheSameEvidence(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "users.go"), `package sample
+
+func buildUsers() {
+	loadUsers()
+}
+
+func loadUsers() {}
+`)
+	cfg := config.Config{Rules: []config.Rule{
+		{
+			ID:          "naming",
+			Description: "Names describe the work.",
+			Severity:    config.SeverityWarning,
+			Kinds:       []config.TargetKind{config.TargetKindFunction},
+		},
+		{
+			ID:          "database-joins",
+			Description: "Join records in the database.",
+			Severity:    config.SeverityError,
+			Kinds:       []config.TargetKind{config.TargetKindFunction},
+			Context:     config.RuleContext{Callees: true},
+		},
+	}}
+	evaluator := &capturingEvaluator{}
+	report, err := (Runner{
+		Extractor: testGoExtractor(t),
+		Evaluator: evaluator,
+	}).Evaluate(context.Background(), cfg, Options{Root: root, Concurrency: 1})
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	buildBatches := 0
+	for _, batch := range evaluator.batches {
+		if batch.CodeUnit.Name != "buildUsers" {
+			continue
+		}
+		buildBatches++
+		if ids := ruleIDs(batch); len(ids) != 1 {
+			t.Fatalf("buildUsers batch carries %d rules: %#v", len(ids), ids)
+		}
+	}
+	if buildBatches != 2 {
+		t.Fatalf("buildUsers batches = %d, want the enriched rule to keep its own request", buildBatches)
+	}
+	if report.Evaluations != 4 {
+		t.Fatalf("evaluations = %d, want one evaluation per rule and unit", report.Evaluations)
+	}
+}
+
+func TestCheckRespectsEvaluatorRuleLimit(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "sample.go"), `package sample
+
+func First() {}
+`)
+	cfg := config.Config{Rules: []config.Rule{
+		{ID: "first", Description: "First.", Severity: config.SeverityWarning},
+		{ID: "second", Description: "Second.", Severity: config.SeverityWarning},
+	}}
+	evaluator := &limitedEvaluator{limit: 1, capture: &capturingEvaluator{}}
+	if _, err := (Runner{
+		Extractor: testGoExtractor(t),
+		Evaluator: evaluator,
+	}).Evaluate(context.Background(), cfg, Options{Root: root, Concurrency: 1}); err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	for _, batch := range evaluator.capture.batches {
+		if len(batch.Rules) > 1 {
+			t.Fatalf("batch carries %d rules, want at most 1", len(batch.Rules))
+		}
+	}
+	if len(evaluator.capture.batches) != 2 {
+		t.Fatalf("batches = %d, want one per rule under the cap", len(evaluator.capture.batches))
+	}
+}
+
+func plainEntry(id string, index int) unitRule {
+	return unitRule{rule: ruleWithID(id), index: index}
+}
+
+func ruleWithID(id string) config.Rule {
+	return config.Rule{ID: id, Kinds: []config.TargetKind{config.TargetKindFunction}}
+}
+
+type limitedEvaluator struct {
+	limit   int
+	capture *capturingEvaluator
+}
+
+func (evaluator *limitedEvaluator) Evaluate(
+	ctx context.Context,
+	batch evaluation.Batch,
+) (map[string]evaluation.Result, error) {
+	return evaluator.capture.Evaluate(ctx, batch)
+}
+
+func (evaluator *limitedEvaluator) MaxRulesPerRequest() int {
+	return evaluator.limit
+}
+
+func batchRuleIDs(batch ruleBatch) []string {
+	ids := make([]string, 0, len(batch.rules))
+	for _, rule := range batch.rules {
+		ids = append(ids, rule.ID)
+	}
+	return ids
 }

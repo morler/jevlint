@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -265,6 +266,7 @@ func (runner Runner) planEvaluations(
 ) (Report, []evaluationJob, error) {
 	requests := contextRequests(cfg.Rules)
 	needContext := anyContextRequested(requests)
+	ruleLimit := maxRulesPerRequest(runner.Evaluator)
 	extracted := make([]plannedFile, 0, len(files))
 	extractions := make([]parsing.FileExtraction, 0, len(files))
 	for _, file := range files {
@@ -298,7 +300,10 @@ func (runner Runner) planEvaluations(
 		report.ScannedFiles++
 		report.SourcePaths = append(report.SourcePaths, planned.relative)
 		report.CodeUnits += len(planned.units)
-		jobs = append(jobs, jobsForUnits(planned.units, planned.applicable, requests, index)...)
+		jobs = append(
+			jobs,
+			jobsForUnits(planned.units, planned.applicable, requests, index, ruleLimit)...,
+		)
 	}
 	return report, jobs, nil
 }
@@ -316,6 +321,16 @@ func contextRequests(rules []config.Rule) map[string]evidence.Request {
 		}
 	}
 	return requests
+}
+
+// maxRulesPerRequest reports how many questions the evaluator accepts in one
+// request, or 0 when it publishes no limit.
+func maxRulesPerRequest(evaluator evaluation.Evaluator) int {
+	limit, ok := evaluator.(evaluation.RuleLimitProvider)
+	if !ok {
+		return 0
+	}
+	return limit.MaxRulesPerRequest()
 }
 
 // anyContextRequested reports whether any rule asks for repository evidence.
@@ -429,39 +444,131 @@ func modulePath(root string) string {
 }
 
 // jobsForUnits builds the work for each code unit, grouping rules by the
-// evidence they request so each request carries only the context it needs.
+// evidence they actually receive so each request carries only the context it
+// needs. Rules that resolve to the same evidence in the same order share one
+// request; the context flags are not the grouping key, so two rules that both
+// resolve to no evidence travel together.
+//
+// maxRules caps how many rules one request may carry. A unit whose merged
+// batch would exceed it keeps one batch per requested context instead.
 func jobsForUnits(
 	units []parsing.CodeUnit,
 	rules []config.Rule,
 	requests map[string]evidence.Request,
 	index *repository.RepositoryIndex,
+	maxRules int,
 ) []evaluationJob {
 	jobs := make([]evaluationJob, 0, len(units))
 	for _, unit := range units {
-		groups := make(map[evidence.Request][]config.Rule)
-		order := make([]evidence.Request, 0)
-		for _, rule := range rules {
-			if !appliesToKind(rule, unit.Kind) {
-				continue
-			}
-			request := requests[rule.ID]
-			if _, exists := groups[request]; !exists {
-				order = append(order, request)
-			}
-			groups[request] = append(groups[request], rule)
-		}
-		sort.SliceStable(order, func(i, j int) bool {
-			return requestRank(order[i]) < requestRank(order[j])
-		})
-		for _, request := range order {
+		entries := unitRuleEntries(unit, rules, requests, index)
+		batches := mergeByEvidence(entries, maxRules)
+		for _, batch := range batches {
 			jobs = append(jobs, evaluationJob{
-				rules:    groups[request],
+				rules:    batch.rules,
 				unit:     unit,
-				evidence: index.EvidenceFor(unit, request),
+				evidence: batch.evidence,
 			})
 		}
 	}
 	return jobs
+}
+
+// unitRule is one rule that applies to a unit along with the request it made,
+// the evidence that request resolved to, and the order the rules are judged in.
+type unitRule struct {
+	rule    config.Rule
+	request evidence.Request
+	items   []evidence.Evidence
+	rank    int
+	index   int
+}
+
+// unitRuleEntries lists the rules that apply to a unit with their evidence, in
+// the order they are judged: plain requests first, then by requested context,
+// ties by configuration order.
+func unitRuleEntries(
+	unit parsing.CodeUnit,
+	rules []config.Rule,
+	requests map[string]evidence.Request,
+	index *repository.RepositoryIndex,
+) []unitRule {
+	entries := make([]unitRule, 0, len(rules))
+	for position, rule := range rules {
+		if !appliesToKind(rule, unit.Kind) {
+			continue
+		}
+		request := requests[rule.ID]
+		entries = append(entries, unitRule{
+			rule:    rule,
+			request: request,
+			items:   index.EvidenceFor(unit, request),
+			rank:    requestRank(request),
+			index:   position,
+		})
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].rank != entries[j].rank {
+			return entries[i].rank < entries[j].rank
+		}
+		return entries[i].index < entries[j].index
+	})
+	return entries
+}
+
+// ruleBatch is one evaluation batch of a unit: the rules that share it and the
+// evidence it carries.
+type ruleBatch struct {
+	rules    []config.Rule
+	evidence []evidence.Evidence
+	ids      map[string]struct{}
+}
+
+// mergeByEvidence groups consecutive rules that resolve to the same evidence in
+// the same order. Grouping consecutive runs keeps the judged order of an
+// unmerged run, so findings keep their order. A rule whose ID already belongs
+// to the open batch, or a rule that would push the batch past maxRules, starts
+// a new batch instead.
+func mergeByEvidence(entries []unitRule, maxRules int) []ruleBatch {
+	batches := make([]ruleBatch, 0, len(entries))
+	for _, entry := range entries {
+		batch := openBatch(batches)
+		if batch != nil &&
+			slices.Equal(batch.evidence, entry.items) &&
+			len(batch.rules) < allowedRules(maxRules) &&
+			!batch.duplicates(entry.rule.ID) {
+			batch.rules = append(batch.rules, entry.rule)
+			batch.ids[entry.rule.ID] = struct{}{}
+			continue
+		}
+		batches = append(batches, ruleBatch{
+			rules:    []config.Rule{entry.rule},
+			evidence: entry.items,
+			ids:      map[string]struct{}{entry.rule.ID: {}},
+		})
+	}
+	return batches
+}
+
+// openBatch returns the batch under construction, or nil when none is open.
+func openBatch(batches []ruleBatch) *ruleBatch {
+	if len(batches) == 0 {
+		return nil
+	}
+	return &batches[len(batches)-1]
+}
+
+// duplicates reports whether a rule ID already belongs to the batch.
+func (batch ruleBatch) duplicates(id string) bool {
+	_, exists := batch.ids[id]
+	return exists
+}
+
+// allowedRules turns the backend cap into a batch size. Zero means unlimited.
+func allowedRules(maxRules int) int {
+	if maxRules <= 0 {
+		return int(^uint(0) >> 1)
+	}
+	return maxRules
 }
 
 // requestRank orders context signatures deterministically. An empty request

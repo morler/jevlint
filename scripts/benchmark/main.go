@@ -167,8 +167,8 @@ func writeFixture(dir string) error {
 	return os.WriteFile(filepath.Join(dir, ".jevlint.json"), []byte(cfg), 0600)
 }
 
-func run(delay time.Duration) error {
-	root, err := os.Getwd()
+func run(root string, delay time.Duration) error {
+	root, err := resolveRoot(root)
 	if err != nil {
 		return err
 	}
@@ -177,18 +177,9 @@ func run(delay time.Duration) error {
 		return err
 	}
 	defer os.RemoveAll(work)
-	binary := filepath.Join(work, "jevlint")
-	if runtime.GOOS == "windows" {
-		binary += ".exe"
-	}
-	goTool, err := exec.LookPath("go")
+	binary, err := buildCLI(work)
 	if err != nil {
 		return err
-	}
-	build := exec.Command(goTool, "build", "-o", binary, "./cmd/jevlint")
-	build.Stderr = os.Stderr
-	if err := build.Run(); err != nil {
-		return fmt.Errorf("build CLI: %w", err)
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"go": runtime.Version(), "platform": runtime.GOOS + "/" + runtime.GOARCH, "delay_ms": delay.Milliseconds()}); err != nil {
 		return err
@@ -197,6 +188,44 @@ func run(delay time.Duration) error {
 	server := httptest.NewServer(m)
 	defer server.Close()
 	b := benchmark{binary: binary, endpoint: server.URL + "/v1/systemone", meter: m}
+	if err := b.measureInternal(root, work); err != nil {
+		return err
+	}
+	return b.checkLocalization(work)
+}
+
+// resolveRoot returns the checkout to lint.
+func resolveRoot(root string) (string, error) {
+	if root == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		root = cwd
+	}
+	return filepath.Abs(root)
+}
+
+// buildCLI builds the CLI into the work directory and returns its path.
+func buildCLI(work string) (string, error) {
+	binary := filepath.Join(work, "jevlint")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		return "", err
+	}
+	build := exec.Command(goTool, "build", "-o", binary, "./cmd/jevlint")
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		return "", fmt.Errorf("build CLI: %w", err)
+	}
+	return binary, nil
+}
+
+// measureInternal measures the internal/ scan at each concurrency.
+func (b benchmark) measureInternal(root, work string) error {
 	var baseline sample
 	for _, concurrency := range []int{4, 8, 16} {
 		result, err := b.measure(root, "internal", filepath.Join(work, fmt.Sprintf("cache-%d", concurrency)), concurrency, 0)
@@ -211,7 +240,7 @@ func run(delay time.Duration) error {
 		}
 		baseline = result
 	}
-	return b.checkLocalization(work)
+	return nil
 }
 
 func (b benchmark) checkLocalization(work string) error {
@@ -234,11 +263,12 @@ func (b benchmark) checkLocalization(work string) error {
 
 func main() {
 	delay := flag.Int("delay-ms", 12, "simulated delay per request (milliseconds)")
+	root := flag.String("root", "", "directory to scan and lint (default: the current checkout)")
 	flag.Parse()
 	if *delay < 0 {
 		log.Fatal("--delay-ms must be non-negative")
 	}
-	if err := run(time.Duration(*delay) * time.Millisecond); err != nil {
+	if err := run(*root, time.Duration(*delay)*time.Millisecond); err != nil {
 		log.Fatal(err)
 	}
 }

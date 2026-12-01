@@ -31,6 +31,11 @@ type Provider interface {
 	Headers() map[string]string
 }
 
+// maxQuestionsProvider is a provider that caps the questions per request.
+type maxQuestionsProvider interface {
+	MaxQuestions() int
+}
+
 // NewClientFromEnv selects a provider from the environment and builds a client.
 //
 // The default provider talks to a Jev/SystemOne service (TypeSafe by default)

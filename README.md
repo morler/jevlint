@@ -380,6 +380,8 @@ Use `--delay-ms 0` to remove the default 12 ms simulated service delay.
 The JSON Lines output separates rule evaluations from HTTP requests and reports
 body bytes, peak concurrency, cache hits, and wall time (excluding the build).
 See [the recorded baseline](scripts/benchmark.md) for comparison data.
+Pass `--root DIR` to lint another checkout with the current binary, so a change
+can be measured against the same corpus.
 
 ## Eval
 
