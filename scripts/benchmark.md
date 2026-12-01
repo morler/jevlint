@@ -8,6 +8,23 @@ current binary; that is how the samples below compare two revisions of Jevlint
 on one corpus. The HTTP service listens only on loopback, returns fixed
 answers, and simulates 12 ms of processing per request by default.
 
+## Reproduce the before/after comparison
+
+From the repository root, build the current benchmark tool once. Run it
+from each archived checkout so it builds the CLI at that revision. Both
+CLIs scan the same `9d453df` corpus.
+
+```sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/before" "$work/after"
+git archive 9d453df | tar -xf - -C "$work/before"
+git archive 71b5a22 | tar -xf - -C "$work/after"
+go build -o "$work/benchmark" ./scripts/benchmark
+(cd "$work/before" && "$work/benchmark" --root "$work/before")
+(cd "$work/after" && "$work/benchmark" --root "$work/before")
+```
+
 ## Recorded sample
 
 Source baseline: `9d453df` (before request merging). Environment: Linux x86-64
